@@ -1,0 +1,47 @@
+# legacy/docker-compose.yml
+# Старый (legacy) стек: Mattermost v9.5 + MySQL 8.0
+services:
+ mattermost:
+ image: mattermost/mattermost:9.5
+ container_name: mattermost
+ ports:
+ - "8065:8065"
+ environment:
+ - MM_SQLSETTINGS_DRIVERNAME=github.com/Masterminds/squirrel
+ - MM_SQLSETTINGS_DATASOURCE=root:MM_ROOT_PASSWORD@tcp(mattermostmysql:3306)/mattermost
+ - MM_SQLSETTINGS_DATASOURCESSLMODE=disabled
+ - MM_SERVICESETTINGS_SITEURL=http://localhost:8065
+ - MM_TEAMSSETTINGS_ENABLEOPENSERVER=false
+ volumes:
+ # Общий том с пользовательскими файлами (аватары, вложения) —
+ # должен быть переиспользован в docker-compose.prod.yml
+ - mattermost_data:/mattermost/data
+ - mattermost_logs:/mattermost/logs
+ networks:
+ - mattermost_network
+ depends_on:
+ - mattermost-mysql
+ restart: unless-stopped
+ mattermost-mysql:
+ image: mysql:8.0
+ container_name: mattermost-mysql
+ environment:
+ - MYSQL_ROOT_PASSWORD=MM_ROOT_PASSWORD
+ - MYSQL_DATABASE=mattermost
+ - MYSQL_USER=mmuser
+ - MYSQL_PASSWORD=MM_MMUSER_PASSWORD
+ - TZ=UTC
+ command: ["--character-set-server=utf8mb4", "--collationserver=utf8mb4_general_ci"]
+ volumes:
+ - mysql_data:/var/lib/mysql
+ - ./init:/docker-entrypoint-initdb.d:ro
+ networks:
+ - mattermost_network
+ restart: unless-stopped
+networks:
+ mattermost_network:
+ driver: bridge
+volumes:
+ mattermost_data:
+ mattermost_logs:
+ mysql_data:

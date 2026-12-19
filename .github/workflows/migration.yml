@@ -1,113 +1,117 @@
-name: Idempotent Mattermost Migration & Upgrade
+name: Build & Publish syspulse .deb to Nexus (APT)
 
 on:
   push:
-    branches: ["migration"]
+    branches: ["release"]
   workflow_dispatch:
 
 env:
-  COMPOSE_FILE: docker-compose.prod.yml
+  GO_VERSION: "1.21"
+  APT_DIST: stable
+  APT_COMPONENT: main
 
 jobs:
-  migrate-and-deploy:
+  build-publish-verify:
     runs-on: self-hosted
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Check Migration Status
-        id: check_status
-        shell: bash
-        run: |
-          if [ -f "$HOME/.mattermost_migration_completed" ]; then
-            echo "✅ Already migrated. Skipping data transfer."
-            echo "already_migrated=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "⚠️ Migration required."
-            echo "already_migrated=false" >> "$GITHUB_OUTPUT"
-          fi
+      # — 1. Сборка статического бинарника ———————————————
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
 
-      - name: Backup Legacy MySQL
-        if: steps.check_status.outputs.already_migrated == 'false'
+      - name: Build static Linux binary
         shell: bash
-        env:
-          DB_MYSQL_ROOT_PASSWORD: ${{ secrets.DB_MYSQL_ROOT_PASSWORD }}
         run: |
           set -euo pipefail
-          BACKUP_NAME="mattermost_mysql_backup_${GITHUB_RUN_ID}.sql"
-          if docker ps --format '{{.Names}}' | grep -q '^mattermost-mysql$'; then
-            docker exec mattermost-mysql \
-              mysqldump -u root -p"${DB_MYSQL_ROOT_PASSWORD}" mattermost > "$BACKUP_NAME"
-            echo "Backup saved: $BACKUP_NAME"
-          else
-            echo "Error: legacy MySQL container is not running!"
-            exit 1
-          fi
+          mkdir -p dist
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o dist/syspulse .
+          ls -lh dist/syspulse
+          echo "✅ Binary built"
 
-      - name: Start Target PostgreSQL
-        if: steps.check_status.outputs.already_migrated == 'false'
+      # — 2. Упаковка в .deb ———————————————
+      - name: Package as .deb
+        id: pack
         shell: bash
-        env:
-          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
-        run: |
-          docker compose -f "$COMPOSE_FILE" up -d mattermost-postgres
-          echo "Waiting for PostgreSQL..."
-          for i in $(seq 1 30); do
-            if docker exec mattermost-postgres pg_isready -U mmuser -d mattermost; then
-              echo "Postgres ready"
-              break
-            fi
-            sleep 2
-          done
-
-      - name: Run pgloader (idempotent with include drop)
-        if: steps.check_status.outputs.already_migrated == 'false'
-        shell: bash
-        env:
-          DB_MYSQL_ROOT_PASSWORD: ${{ secrets.DB_MYSQL_ROOT_PASSWORD }}
-          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
         run: |
           set -euo pipefail
-          docker run --rm --network=legacy_mattermost_network \
-            mattermost/mattermost-pgloader:latest \
-            pgloader \
-              --with "include drop" \
-              "mysql://root:${DB_MYSQL_ROOT_PASSWORD}@mattermost-mysql/mattermost" \
-              "postgresql://mmuser:${DB_POSTGRES_PASSWORD}@mattermost-postgres/mattermost"
+          PKG=syspulse
+          VER=$(grep -oP 'const Version = "\K[0-9.]+' main.go)
+          echo "Building package ${PKG} version ${VER}"
+          echo "pkg_ver=${VER}" >> "$GITHUB_OUTPUT"
 
-      - name: Mark Migration as Completed
-        if: steps.check_status.outputs.already_migrated == 'false'
-        shell: bash
-        run: touch "$HOME/.mattermost_migration_completed"
+          ROOT=build/${PKG}_${VER}
+          mkdir -p "${ROOT}/DEBIAN" "${ROOT}/usr/bin"
+          cp dist/syspulse "${ROOT}/usr/bin/${PKG}"
+          chmod 755 "${ROOT}/usr/bin/${PKG}"
 
-      - name: Stop legacy stack
-        shell: bash
-        run: |
-          docker compose -p legacy -f legacy/docker-compose.yml rm -sf mattermost mattermost-mysql
+          cat > "${ROOT}/DEBIAN/control" <<EOF
+          Package: ${PKG}
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: DevOps Team <devops@example.com>
+          Description: Lightweight CLI tool for a system health snapshot
+          Reads /proc and reports uptime, load average and memory info.
+          Depends: libc6 (>= 2.17)
+          EOF
 
-      - name: Deploy Upgraded Stack
+          mkdir -p dist
+          dpkg-deb --build --root-owner-group "${ROOT}" "dist/${PKG}_${VER}_amd64.deb"
+          echo "deb_path=dist/${PKG}_${VER}_amd64.deb" >> "$GITHUB_OUTPUT"
+
+      # — 3. Публикация в Nexus (APT deploy) ———————————————
+      - name: Upload .deb to Nexus (APT deploy)
         shell: bash
         env:
-          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
         run: |
-          docker compose -f "$COMPOSE_FILE" up -d --remove-orphans
-          echo "Waiting for Mattermost to boot..."
-          sleep 30
+          set -euo pipefail
+          DEB=$(basename "${{ steps.pack.outputs.deb_path }}")
+          URL="http://${NEXUS_HOST}:8081/repository/syspulse/deb/binary/${APT_DIST}/${APT_COMPONENT}/syspulse/binary/amd64/${DEB}"
+          echo "Uploading ${DEB} to ${URL}"
+          curl --fail --silent --show-error \
+            --user "${NEXUS_USER}:${NEXUS_PASSWORD}" \
+            -H "Content-Type: application/vnd.debian.binary-package" \
+            --upload-file "${{ steps.pack.outputs.deb_path }}" \
+            "${URL}"
+          echo "✅ Package ${DEB} deployed to Nexus APT repository 'syspulse'."
 
-      - name: Health Check
+      # — 4. Верификация установки через apt в чистом Ubuntu ———————————————
+      - name: Verify install via apt in Ubuntu container
         shell: bash
         env:
-          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
         run: |
-          set -e
-          for i in $(seq 1 20); do
-            if curl -fsS http://localhost:8065/api/v4/system/ping; then
-              echo "✅ Mattermost is up on Postgres!"
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "❌ Health check failed. Logs:"
-          docker compose -f "$COMPOSE_FILE" logs
-          exit 1
+          set -euo pipefail
+          echo "Installing syspulse from Nexus inside clean ubuntu:22.04..."
+          docker run --rm ubuntu:22.04 bash -c '
+            set -euo pipefail
+            apt-get update -y
+            apt-get install -y --no-install-recommends ca-certificates curl
+            echo "deb [trusted=yes] http://'"${NEXUS_HOST}"':8081/repository/syspulse/ '"${APT_DIST}"' '"${APT_COMPONENT}"'" > /etc/apt/sources.list.d/syspulse.list
+            apt-get update
+            apt-get install -y syspulse
+            echo "---- package info ----"
+            dpkg -s syspulse | grep -E "^(Package|Version|Architecture)"
+            echo "---- run app ----"
+            syspulse --version
+            syspulse
+          '
+          echo "✅ Verification passed: syspulse installed from Nexus and runs correctly."
+
+      # — 5. Артефакты (для аудита) ———————————————
+      - name: Save .deb as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: syspulse-deb
+          path: dist/*.deb
+          retention-days: 7

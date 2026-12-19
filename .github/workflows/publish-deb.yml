@@ -6,7 +6,6 @@ on:
   workflow_dispatch:
 
 env:
-  GO_VERSION: "1.21"
   APT_DIST: stable
   APT_COMPONENT: main
 
@@ -18,30 +17,26 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-
-      - name: Build static Linux binary
-        run: |
-          mkdir -p dist
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o dist/syspulse .
-          ls -lh dist/syspulse
-
-      - name: Package as .deb
+      - name: Build and package .deb in Docker
         id: pack
+        shell: bash
         run: |
-          PKG=syspulse
-          VER=$(grep -oP 'const Version = "\K[0-9.]+' main.go)
-          echo "pkg_ver=${VER}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src" -w /src golang:1.21 bash -c '
+            set -euo pipefail
+            apt-get update -qq && apt-get install -y -qq dpkg
+            mkdir -p dist
+            GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o dist/syspulse .
+            ls -lh dist/syspulse
 
-          ROOT="build/${PKG}_${VER}"
-          mkdir -p "${ROOT}/DEBIAN" "${ROOT}/usr/bin"
-          cp dist/syspulse "${ROOT}/usr/bin/${PKG}"
-          chmod 755 "${ROOT}/usr/bin/${PKG}"
+            PKG=syspulse
+            VER=$(grep -oP "const Version = \"\K[0-9.]+" main.go)
+            ROOT="build/${PKG}_${VER}"
+            mkdir -p "${ROOT}/DEBIAN" "${ROOT}/usr/bin"
+            cp dist/syspulse "${ROOT}/usr/bin/${PKG}"
+            chmod 755 "${ROOT}/usr/bin/${PKG}"
 
-          cat > "${ROOT}/DEBIAN/control" <<EOF
+            cat > "${ROOT}/DEBIAN/control" <<EOF
           Package: ${PKG}
           Version: ${VER}
           Section: utils
@@ -53,11 +48,14 @@ jobs:
           Depends: libc6 (>= 2.17)
           EOF
 
-          mkdir -p dist
-          dpkg-deb --build --root-owner-group "${ROOT}" "dist/${PKG}_${VER}_amd64.deb"
-          echo "deb_path=dist/${PKG}_${VER}_amd64.deb" >> "$GITHUB_OUTPUT"
+            dpkg-deb --build --root-owner-group "${ROOT}" "dist/${PKG}_${VER}_amd64.deb"
+            echo "VER=${VER}" > .ver
+          '
+          VER=$(cat .ver)
+          echo "deb_path=dist/syspulse_${VER}_amd64.deb" >> "$GITHUB_OUTPUT"
 
       - name: Upload .deb to Nexus (APT deploy)
+        shell: bash
         run: |
           set -euo pipefail
           DEB=$(basename "${{ steps.pack.outputs.deb_path }}")
@@ -70,6 +68,7 @@ jobs:
           echo "✅ Package ${DEB} deployed to Nexus APT repository 'syspulse'."
 
       - name: Verify install via apt in Ubuntu container
+        shell: bash
         run: |
           set -euo pipefail
           docker run --rm \

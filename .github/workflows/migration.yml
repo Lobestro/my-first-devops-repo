@@ -84,7 +84,7 @@ jobs:
       - name: Stop legacy stack
         shell: bash
         run: |
-          docker rm -f mattermost-mysql mattermost || true
+          docker compose -p legacy -f legacy/docker-compose.yml rm -sf mattermost mattermost-mysql
 
       - name: Deploy Upgraded Stack
         shell: bash
